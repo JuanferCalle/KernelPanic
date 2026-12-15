@@ -626,13 +626,22 @@ export function createGame(container) {
     if (q.has('say')) say(q.get('say'), 60000);
   }
 
-  // --- Movimiento con colisiones (por eje, para deslizar en paredes) ---
+  // --- Movimiento con colisiones ---
+  // La dirección sale de hacia dónde mira la cámara (solo el giro horizontal) y world.move la recorre
+  // deslizándose por paredes y muebles (ver world.jsx)
   const RADIUS = 0.3;
   const EYE = 1.7;
-  function tryMove(fn) {
-    const old = camera.position.clone();
-    fn();
-    if (world.collides(camera.position, RADIUS)) camera.position.copy(old);
+  const fwd = new THREE.Vector3();
+  const UP = new THREE.Vector3(0, 1, 0);
+  const right = new THREE.Vector3();
+  function walk(dt, f, r, sprint) {
+    camera.getWorldDirection(fwd).setY(0).normalize();
+    right.crossVectors(fwd, UP);
+    const dx = fwd.x * f + right.x * r, dz = fwd.z * f + right.z * r;
+    const len = Math.hypot(dx, dz);
+    if (!len) return;
+    const speed = (sprint ? 4.6 : 2.8) * dt;
+    world.move(camera.position, (dx / len) * speed, (dz / len) * speed, RADIUS);
   }
 
   const timer = new THREE.Timer();
@@ -654,13 +663,12 @@ export function createGame(container) {
     let moving = 0;
     if (controls.isLocked && state === 'playing') {
       const sprint = keys.ShiftLeft || keys.ShiftRight;
-      const speed = (sprint ? 4.6 : 2.8) * dt;
       const f = (keys.KeyW ? 1 : 0) - (keys.KeyS ? 1 : 0);
       const r = (keys.KeyD ? 1 : 0) - (keys.KeyA ? 1 : 0);
-      const k = f && r ? Math.SQRT1_2 : 1;
-      if (f) tryMove(() => controls.moveForward(f * speed * k));
-      if (r) tryMove(() => controls.moveRight(r * speed * k));
-      if (f || r) moving = sprint ? 1 : 0.6;
+      if (f || r) {
+        walk(dt, f, r, sprint);
+        moving = sprint ? 1 : 0.6;
+      }
     }
     if (state === 'terminal' || state === 'keypad' || (controls.isLocked && (state === 'playing' || state === 'rebooting'))) {
       timeLeft = Math.max(0, timeLeft - dt);
@@ -816,6 +824,18 @@ export function createGame(container) {
       flash: (on = true) => setFlashlight(on),
       ui: () => getUi(),
       reach: () => reachableCells().size, // celdas de 25 cm alcanzables caminando desde la cámara
+      // Simula mantener teclas: f/r en -1..1, yaw en grados (0 = mirando a -z), a 60 cuadros por segundo
+      walk(seconds, f, r, yawDeg, sprint = false) {
+        if (yawDeg !== undefined) camera.rotation.set(0, THREE.MathUtils.degToRad(yawDeg), 0, 'YXZ');
+        for (let i = 0; i < Math.round(seconds * 60); i++) walk(1 / 60, f, r, sprint);
+        return [+camera.position.x.toFixed(3), +camera.position.z.toFixed(3)];
+      },
+      place(x, z, yawDeg = 0) {
+        camera.position.set(x, EYE, z);
+        camera.rotation.set(0, THREE.MathUtils.degToRad(yawDeg), 0, 'YXZ');
+      },
+      collides: (x, z, r = RADIUS) => world.collides(new THREE.Vector3(x, 0, z), r),
+      world: () => world,
       use(key) {
         if (state !== 'playing') return { ok: false, why: `estado ${state}` };
         if (puzzles.reading) puzzles.closeReading();

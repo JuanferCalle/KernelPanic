@@ -318,6 +318,83 @@ export function buildWorld(scene, gltf) {
     return doors.some((d) => !d.open && d.box.intersectsBox(probe));
   }
 
+  // --- Movimiento con deslizamiento ---
+  // Antes se probaba el paso completo y, si tocaba algo, se descartaba: al caminar en diagonal contra una pared
+  // el jugador quedaba trabado según hacia dónde mirara. Ahora el paso se divide en tramos cortos y, después de
+  // cada uno, el círculo del jugador se empuja fuera de lo que esté tocando, en la dirección de la normal.
+  // Así se desliza a lo largo de paredes en cualquier ángulo y en las esquinas, sin atravesar nada.
+  const near = { x: 0, z: 0 };
+  function nearestOnSegment(px, pz, ax, az, bx, bz) {
+    const dx = bx - ax, dz = bz - az;
+    const len2 = dx * dx + dz * dz;
+    const t = len2 > 0 ? Math.max(0, Math.min(1, ((px - ax) * dx + (pz - az) * dz) / len2)) : 0;
+    near.x = ax + t * dx;
+    near.z = az + t * dz;
+    return (near.x - px) ** 2 + (near.z - pz) ** 2;
+  }
+  // Empuja p fuera de una figura dada por su punto más cercano (qx, qz); inside = el centro quedó dentro de ella
+  function pushFrom(p, r, qx, qz, inside) {
+    let nx = p.x - qx, nz = p.z - qz;
+    const d = Math.hypot(nx, nz);
+    if (!inside && d >= r) return false;
+    if (d < 1e-6) return false; // sin dirección definida: lo resuelve la comprobación final de move()
+    if (inside) { nx = -nx; nz = -nz; } // salir por el borde más cercano
+    const push = (inside ? d + r : r - d) + 1e-4;
+    p.x += (nx / d) * push;
+    p.z += (nz / d) * push;
+    return true;
+  }
+  function pushOut(p, r) {
+    for (let iter = 0; iter < 4; iter++) {
+      let moved = false;
+      for (const tri of query(p.x - r, p.x + r, p.z - r, p.z + r)) {
+        if (!tri.blocks) continue;
+        const { a, b, c } = tri;
+        let best = nearestOnSegment(p.x, p.z, a.x, a.z, b.x, b.z), qx = near.x, qz = near.z;
+        for (const [u, v] of [[b, c], [c, a]]) {
+          const d2 = nearestOnSegment(p.x, p.z, u.x, u.z, v.x, v.z);
+          if (d2 < best) [best, qx, qz] = [d2, near.x, near.z];
+        }
+        // ¿Centro dentro del triángulo? (superficies horizontales; las caras verticales no tienen área vista desde arriba)
+        const area = (b.x - a.x) * (c.z - a.z) - (b.z - a.z) * (c.x - a.x);
+        let inside = false;
+        if (Math.abs(area) > 1e-6) {
+          const s1 = (b.x - a.x) * (p.z - a.z) - (b.z - a.z) * (p.x - a.x);
+          const s2 = (c.x - b.x) * (p.z - b.z) - (c.z - b.z) * (p.x - b.x);
+          const s3 = (a.x - c.x) * (p.z - c.z) - (a.z - c.z) * (p.x - c.x);
+          inside = (s1 >= 0 && s2 >= 0 && s3 >= 0) || (s1 <= 0 && s2 <= 0 && s3 <= 0);
+        }
+        if (pushFrom(p, r, qx, qz, inside)) moved = true;
+      }
+      for (const d of doors) {
+        if (d.open) continue;
+        const { min, max } = d.box;
+        const inside = p.x > min.x && p.x < max.x && p.z > min.z && p.z < max.z;
+        let qx = Math.max(min.x, Math.min(max.x, p.x)), qz = Math.max(min.z, Math.min(max.z, p.z));
+        if (inside) {
+          // el borde más cercano del rectángulo de la puerta
+          const opts = [[min.x, p.z, p.x - min.x], [max.x, p.z, max.x - p.x], [p.x, min.z, p.z - min.z], [p.x, max.z, max.z - p.z]];
+          [qx, qz] = opts.reduce((m, o) => (o[2] < m[2] ? o : m));
+        }
+        if (pushFrom(p, r, qx, qz, inside)) moved = true;
+      }
+      if (!moved) break;
+    }
+  }
+  // Mueve p (se modifica) dx, dz metros en el plano XZ con radio r, deslizándose por lo que toque
+  const moveStart = new THREE.Vector3();
+  function move(p, dx, dz, r) {
+    moveStart.copy(p);
+    const steps = Math.max(1, Math.ceil(Math.hypot(dx, dz) / (r * 0.25))); // tramos de 7.5 cm: nunca cruza un muro
+    for (let i = 0; i < steps; i++) {
+      p.x += dx / steps;
+      p.z += dz / steps;
+      pushOut(p, r);
+    }
+    // Seguridad: si quedó metido en algo (p. ej. una esquina muy cerrada), se queda donde estaba
+    if (collides(p, r - 0.002)) p.copy(moveStart);
+  }
+
   // Distancia hasta lo primero que toca el rayo (pared, mueble o piso), máximo `max`
   const hitPoint = new THREE.Vector3();
   const rayEnd = new THREE.Vector3();
@@ -602,6 +679,7 @@ export function buildWorld(scene, gltf) {
   return {
     textures: T,
     collides,
+    move,
     rayBlocked,
     rayDistance,
     doors,
