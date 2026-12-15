@@ -18,6 +18,12 @@ let state = {
   termOpen: false,
   termLog: '',
   termUnlocked: false,
+  termMode: 'password', // password (NOC) | reboot (consola de la puerta blindada)
+  termTitle: '',
+  keypadOpen: false,  // teclado de la caja fuerte (Puzzle 3)
+  keypadStatus: '',   // '' | 'ok' | 'error'
+  keys: { tarjeta: false, roja: false, usb: false }, // llaves encontradas para la puerta blindada
+  muted: false,
   overlayOpen: true,
   overlayTitle: 'KERNEL PANIC',
   overlayText: 'Cargando modelos...',

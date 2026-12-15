@@ -1,10 +1,14 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
+// Solo los módulos del índice espacial de jsts (no toda la librería de geometría)
+import STRtree from 'jsts/org/locationtech/jts/index/strtree/STRtree.js';
+import Envelope from 'jsts/org/locationtech/jts/geom/Envelope.js';
+import ItemVisitor from 'jsts/org/locationtech/jts/index/ItemVisitor.js';
 import { makeTextures, makePanel, normalMapFrom, roughnessMapFrom, brushedMetal } from './textures.jsx';
 
 // Mundo construido desde models3d/kernelpanic_mapa.glb (Blender).
 // Todo lo que el juego necesita sale de los nombres y userData (extras de glTF) del mapa:
-//   colision: true   -> cajas de colisión        Puerta_*        -> puertas corredizas
+//   colision: true   -> colisiones (STRtree)      Puerta_*        -> puertas corredizas
 //   LP_*             -> dónde poner las luces     Luminarias_<Zona> -> lámparas emisivas por zona
 //   Piso_<Zona>      -> límites de cada zona (minimapa y zona actual)
 
@@ -98,6 +102,54 @@ function buildHeightmap(meshes, bounds) {
   };
 }
 
+// --- Índice espacial de colisiones: STRtree (Sort-Tile-Recursive) de jsts ---
+// Cada triángulo de los meshes con colisión entra al árbol con su rectángulo en el plano XZ (visto desde arriba).
+// El árbol se arma una sola vez (build) agrupando rectángulos cercanos; luego cada consulta descarta en pocos
+// pasos todo lo que está lejos y solo se revisan con precisión los triángulos alrededor del jugador o del rayo.
+function buildColliderIndex(meshes) {
+  const tree = new STRtree();
+  for (const mesh of meshes) {
+    mesh.updateWorldMatrix(true, false);
+    const pos = mesh.geometry.attributes.position;
+    const index = mesh.geometry.index;
+    const count = index ? index.count : pos.count;
+    for (let t = 0; t < count; t += 3) {
+      const [a, b, c] = [0, 1, 2].map((k) =>
+        new THREE.Vector3().fromBufferAttribute(pos, index ? index.getX(t + k) : t + k).applyMatrix4(mesh.matrixWorld));
+      const top = Math.max(a.y, b.y, c.y), bottom = Math.min(a.y, b.y, c.y);
+      const tri = {
+        a, b, c,
+        // Bloquea al caminar si sobresale del piso más que un escalón y no está por encima de la cabeza
+        blocks: top >= STEP && bottom <= HEADROOM,
+      };
+      tree.insert(new Envelope(Math.min(a.x, b.x, c.x), Math.max(a.x, b.x, c.x), Math.min(a.z, b.z, c.z), Math.max(a.z, b.z, c.z)), tri);
+    }
+  }
+  tree.build();
+  return tree;
+}
+
+// ¿El círculo (x, z, r) del jugador toca el triángulo visto desde arriba?
+// Las caras verticales de las paredes se ven como segmentos: basta con la distancia a los bordes.
+function distToSegment2(px, pz, ax, az, bx, bz) {
+  const dx = bx - ax, dz = bz - az;
+  const len2 = dx * dx + dz * dz;
+  const t = len2 > 0 ? Math.max(0, Math.min(1, ((px - ax) * dx + (pz - az) * dz) / len2)) : 0;
+  const ex = ax + t * dx - px, ez = az + t * dz - pz;
+  return ex * ex + ez * ez;
+}
+function circleHitsTriangle(x, z, r, { a, b, c }) {
+  const r2 = r * r;
+  if (distToSegment2(x, z, a.x, a.z, b.x, b.z) <= r2) return true;
+  if (distToSegment2(x, z, b.x, b.z, c.x, c.z) <= r2) return true;
+  if (distToSegment2(x, z, c.x, c.z, a.x, a.z) <= r2) return true;
+  // Centro dentro del triángulo (superficies horizontales: mesas, estantes)
+  const s1 = (b.x - a.x) * (z - a.z) - (b.z - a.z) * (x - a.x);
+  const s2 = (c.x - b.x) * (z - b.z) - (c.z - b.z) * (x - b.x);
+  const s3 = (a.x - c.x) * (z - c.z) - (a.z - c.z) * (x - c.x);
+  return (s1 >= 0 && s2 >= 0 && s3 >= 0) || (s1 <= 0 && s2 <= 0 && s3 <= 0);
+}
+
 // --- Rendimiento: geometría estática fusionada por material ---
 // El mapa trae 234 piezas: cada una es un draw call en cada pasada (cámara, sombras, contorno).
 // Todo lo que no se mueve ni es interactivo se junta en un solo mesh por material.
@@ -146,6 +198,8 @@ export function buildWorld(scene, gltf) {
   scene.add(map);
   const get = (name) => map.getObjectByName(name);
   const updaters = [];
+  // Copia por partida: restaurar la energía (Puzzle 2) cambia la configuración de la bodega
+  const zoneCfg = structuredClone(ZONE_LIGHT);
 
   const minimap = { zones: [], bounds: new THREE.Box3() };
   const materials = new Map();
@@ -230,44 +284,60 @@ export function buildWorld(scene, gltf) {
     return minimap.zones.find((z) => p.x >= z.box.min.x && p.x <= z.box.max.x && p.z >= z.box.min.z && p.z <= z.box.max.z);
   }
 
-  // --- Colisiones: mapa de alturas con todos los meshes colision: true (las puertas van aparte: se mueven) ---
+  // --- Colisiones: STRtree (jsts) con los triángulos de todos los meshes colision: true ---
+  // Las puertas van aparte porque se mueven. El mapa de alturas solo se usa para dibujar el minimapa.
   const solidMeshes = [];
   map.traverse((o) => {
     if (!o.isMesh || inherited(o, 'colision') !== true) return;
     for (let p = o; p; p = p.parent) if (doorObjects.has(p)) return;
     solidMeshes.push(o);
   });
-  const grid = buildHeightmap(solidMeshes, minimap.bounds);
+  const grid = buildHeightmap(solidMeshes, minimap.bounds); // para dibujar el minimapa y el plano
   minimap.grid = grid;
+  const colliders = buildColliderIndex(solidMeshes);
+
+  // Consulta al árbol sin crear objetos por cuadro: un sobre (Envelope) y un visitante reutilizables
+  const env = new Envelope();
+  const candidates = [];
+  const visitor = { interfaces_: [ItemVisitor], visitItem: (tri) => candidates.push(tri) };
+  function query(x1, x2, z1, z2) {
+    candidates.length = 0;
+    env.init(x1, x2, z1, z2);
+    colliders.query(env, visitor);
+    return candidates;
+  }
 
   // ¿Un jugador de radio r en (x, z) choca con algo?
   const probe = new THREE.Box3();
   function collides(p, r) {
-    for (let dz = -r; dz <= r; dz += CELL) {
-      for (let dx = -r; dx <= r; dx += CELL) {
-        if (dx * dx + dz * dz <= r * r && grid.at(p.x + dx, p.z + dz) > STEP) return true;
-      }
+    for (const tri of query(p.x - r, p.x + r, p.z - r, p.z + r)) {
+      if (tri.blocks && circleHitsTriangle(p.x, p.z, r, tri)) return true;
     }
     probe.min.set(p.x - r, 0.1, p.z - r);
     probe.max.set(p.x + r, 1.8, p.z + r);
     return doors.some((d) => !d.open && d.box.intersectsBox(probe));
   }
-  // ¿Hay una pared entre el ojo y un punto a `dist` metros sobre el rayo? (para no interactuar a través de muros)
-  const step = new THREE.Vector3();
-  function rayBlocked(ray, dist) {
-    for (let s = 0.1; s < dist; s += CELL * 0.5) {
-      step.copy(ray.direction).multiplyScalar(s).add(ray.origin);
-      if (step.y < grid.at(step.x, step.z)) return true;
-    }
-    return false;
-  }
+
   // Distancia hasta lo primero que toca el rayo (pared, mueble o piso), máximo `max`
+  const hitPoint = new THREE.Vector3();
+  const rayEnd = new THREE.Vector3();
   function rayDistance(ray, max) {
-    for (let s = 0.05; s < max; s += CELL * 0.5) {
-      step.copy(ray.direction).multiplyScalar(s).add(ray.origin);
-      if (step.y < grid.at(step.x, step.z)) return s;
+    rayEnd.copy(ray.direction).multiplyScalar(max).add(ray.origin);
+    let best = max;
+    // Piso (y = 0): no está en el árbol porque no bloquea al caminar
+    if (ray.direction.y < 0) best = Math.min(best, -ray.origin.y / ray.direction.y);
+    const x1 = Math.min(ray.origin.x, rayEnd.x), x2 = Math.max(ray.origin.x, rayEnd.x);
+    const z1 = Math.min(ray.origin.z, rayEnd.z), z2 = Math.max(ray.origin.z, rayEnd.z);
+    for (const tri of query(x1, x2, z1, z2)) {
+      if (ray.intersectTriangle(tri.a, tri.b, tri.c, false, hitPoint)) {
+        best = Math.min(best, hitPoint.distanceTo(ray.origin));
+      }
     }
-    return max;
+    return best;
+  }
+  // ¿Hay una pared entre el ojo y un punto a `dist` metros sobre el rayo? (para no interactuar a través de muros)
+  function rayBlocked(ray, dist) {
+    return dist > 0.1 && rayDistance(ray, dist) < dist;
   }
 
   // --- Luces: se agrupan los vacíos LP_<zona> en pocas luces reales (cada luz extra encarece el render) ---
@@ -302,7 +372,7 @@ export function buildWorld(scene, gltf) {
     for (const l of staticShadows) l.shadow.needsUpdate = true;
   });
   for (const [zone, points] of Object.entries(byZone)) {
-    const cfg = ZONE_LIGHT[zone];
+    const cfg = zoneCfg[zone];
     if (!cfg?.n) continue;
     // Parte los puntos en n grupos a lo largo del eje más largo y pone una luz en el centro de cada grupo
     const box = new THREE.Box3().setFromPoints(points.map((q) => q.p));
@@ -334,7 +404,7 @@ export function buildWorld(scene, gltf) {
   for (const e of extras) pointLight(e.color, e.cd, e.d, e.p);
 
   // Lámparas emisivas por zona (M_Luz_<Zona>): apagadas en las zonas oscuras
-  const lamps = Object.entries(ZONE_LIGHT).map(([zone, cfg]) => {
+  const lamps = Object.entries(zoneCfg).map(([zone, cfg]) => {
     const m = materials.get(`M_Luz_${zone}`);
     return m && { m, base: m.emissiveIntensity, color: m.emissive.clone(), cfg };
   }).filter(Boolean);
@@ -343,6 +413,7 @@ export function buildWorld(scene, gltf) {
   // Efectos: parpadeo del pasillo, luz de emergencia pulsante, bombillo que falla.
   // Alerta roja (SCRUM-21): con menos de 2 minutos todas las luces pasan a rojo intermitente.
   let alert = false;
+  let flicker = 0;                       // segundos de parpadeo general (reinicio del sistema)
   let burst = 0;                         // segundos que le quedan al parpadeo del pasillo
   let nextBurst = 3 + Math.random() * 5; // cuándo empieza el siguiente
   updaters.push((dt, t) => {
@@ -352,6 +423,7 @@ export function buildWorld(scene, gltf) {
       nextBurst = 4 + Math.random() * 6;
     }
     burst = Math.max(0, burst - dt);
+    flicker = Math.max(0, flicker - dt);
     const blink = Math.sin(t * 7) > 0 ? 1 : 0.25;
     for (const { light, cfg, color } of zoneLights) {
       let k = 1;
@@ -360,6 +432,7 @@ export function buildWorld(scene, gltf) {
       else if (cfg.fx === 'emergencia') k = 0.3 + 0.7 * Math.pow(0.5 + 0.5 * Math.sin(t * 2.4), 3);
       else if (cfg.fx === 'falla') k = Math.random() < 0.9 ? 0.6 + Math.random() * 0.15 : Math.random() * 0.3;
       if (alert) k *= blink;
+      if (flicker > 0) k *= Math.random() < 0.45 ? 0.05 : 1.4;
       light.color.copy(alert ? ALERT_COLOR : color);
       light.intensity = cfg.cd * k;
       const lamp = lamps.find((l) => l.cfg === cfg);
@@ -371,7 +444,7 @@ export function buildWorld(scene, gltf) {
   });
   function isDark(p) {
     const zone = zoneAt(p);
-    return !!(zone && ZONE_LIGHT[zone.id]?.oscura);
+    return !!(zone && zoneCfg[zone.id]?.oscura);
   }
 
   // Balizas de alerta girando en la sala de racks (2 haces rojos; los demás vacíos quedan sin luz)
@@ -529,6 +602,22 @@ export function buildWorld(scene, gltf) {
     setAlert(on) {
       alert = on;
     },
+    // Parpadeo de todas las luces durante `seconds` (reinicio del sistema, SCRUM-31)
+    flicker(seconds) {
+      flicker = seconds;
+    },
+    // Puzzle 2 (SCRUM-26): la zona deja de estar a oscuras; su luz se estabiliza y alcanza más
+    // `at`: dónde queda la luz ya encendida (opcional), p. ej. sobre la zona del puzzle
+    restorePower(zone, at) {
+      const cfg = zoneCfg[zone];
+      Object.assign(cfg, { fx: null, oscura: false, cd: 16, d: 14, lum: 0.8 });
+      for (const z of zoneLights) {
+        if (z.cfg !== cfg) continue;
+        z.light.distance = cfg.d;
+        if (at) z.light.position.copy(at);
+      }
+    },
+    material: (name) => materials.get(name),
     // Recalcular las sombras fijas cuando algo cambia en la sala (p. ej. se recoge la linterna)
     refreshShadows() {
       shadowWarmup = Math.max(shadowWarmup, 2);

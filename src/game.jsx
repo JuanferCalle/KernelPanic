@@ -15,6 +15,12 @@ import armsUrl from '../models3d/arms.glb?url';
 import flashlightUrl from '../models3d/flashlight.glb?url';
 import mapaUrl from '../models3d/kernelpanic_mapa.glb?url';
 import { getUi, setUi } from './store.jsx';
+import { flashUniforms } from './shaders.jsx';
+import { createGlitchScreens } from './glitch.jsx';
+import { createAudio } from './audio.jsx';
+import { createPhysics } from './physics.jsx';
+import { createHtml3D } from './hints.jsx';
+import { setupPuzzles } from './puzzles.jsx';
 
 const TIME_LIMIT = 600;
 const ROOT_PASSWORD = '1987'; // pista: Nota_Turno (NOC) -> Placa_Fundacion (recepción)
@@ -22,6 +28,8 @@ const WRONG_PENALTY = 15;     // segundos que se pierden por contraseña incorre
 
 // Crea el juego dentro de `container`. Devuelve las acciones que usa la UI de React
 export function createGame(container) {
+  const loadStart = performance.now(); // SCRUM-34: tiempo de carga hasta "Comenzar"
+  let loadSeconds = 0;
   const listeners = new AbortController();
   const on = (type, fn) => addEventListener(type, fn, { signal: listeners.signal });
 
@@ -49,8 +57,15 @@ export function createGame(container) {
   scene.add(camera);
   scene.add(new THREE.HemisphereLight(0x8090a8, 0x101010, 0.015));
 
+  // Notas en HTML ubicadas en la escena (CSS3DRenderer, SCRUM-29) y sonido 3D (SCRUM-33)
+  const html3d = createHtml3D(container);
+  const audio = createAudio(camera);
+
   let world = null;   // se crea al cargar el mapa de Blender
   let minimap = null; // aparece al recoger el plano
+  let puzzles = null; // puzzles 2 a 4 (puzzles.jsx)
+  let physics = null; // cajas con física (cannon-es)
+  let glitch = null;  // glitch TSL de las pantallas (solo con WebGPU)
 
   // --- Linterna: SpotLight con patrón (cookie) y sombras ---
   // Las luces nunca se ocultan (visible = false recompila todos los shaders); se apagan con intensity = 0
@@ -121,7 +136,7 @@ export function createGame(container) {
   }
 
   // --- Estado del juego ---
-  let state = 'loading'; // loading | ready | playing | terminal | rebooting | won | lost
+  let state = 'loading'; // loading | ready | playing | terminal | keypad | rebooting | won | lost
   let timeLeft = TIME_LIMIT;
   let flashlightOn = false;
   let warming = true;          // compilando shaders: el bucle no dibuja todavía
@@ -137,7 +152,9 @@ export function createGame(container) {
     const used = TIME_LIMIT - Math.ceil(timeLeft);
     const mm = String(Math.floor(used / 60)).padStart(2, '0');
     const ss = String(used % 60).padStart(2, '0');
-    setUi({ termOpen: false, invOpen: false, overlayResult: won ? 'won' : 'lost' });
+    setUi({ termOpen: false, keypadOpen: false, invOpen: false, overlayResult: won ? 'won' : 'lost' });
+    audio.stopAll();
+    audio.play(won ? 'ok' : 'error');
     controls.unlock();
     setOverlay(
       won ? 'SISTEMA RESTAURADO' : 'KERNEL PANIC',
@@ -150,7 +167,10 @@ export function createGame(container) {
   const controls = new PointerLockControls(camera, document.body);
   function clickOverlay() {
     if (state === 'won' || state === 'lost') return location.reload();
-    if (state !== 'loading') controls.lock();
+    if (state !== 'loading') {
+      audio.start(); // el navegador solo deja sonar audio después de un clic
+      controls.lock();
+    }
   }
   controls.addEventListener('lock', () => {
     setUi({ overlayOpen: false });
@@ -169,7 +189,13 @@ export function createGame(container) {
       if (e.code === 'Escape') closeTerminal(false);
       return;
     }
+    if (state === 'keypad') {
+      if (e.code === 'Escape') closeKeypad(false);
+      return;
+    }
     keys[e.code] = true;
+    if (e.code === 'KeyN') toggleMute();
+    if (e.code === 'KeyE' && puzzles?.reading) puzzles.closeReading();
     if ((e.code === 'Tab' || e.code === 'KeyI') && state === 'playing') {
       e.preventDefault();
       setUi({ invOpen: !getUi().invOpen });
@@ -181,8 +207,13 @@ export function createGame(container) {
   on('mousemove', (e) => {
     if (controls.isLocked && vm) vm.look(e.movementX, e.movementY);
   });
+  function toggleMute() {
+    audio.setMuted(!audio.muted);
+    setUi({ muted: audio.muted });
+  }
   function setFlashlight(on) {
     flashlightOn = on;
+    audio.play('click', { volume: 0.5 });
     flashlight.shadow.autoUpdate = on; // apagada no gasta un render de sombras por cuadro (castShadow no cambia: no recompila)
     vm.setLight(on);
   }
@@ -200,7 +231,8 @@ export function createGame(container) {
     interactables.push(object);
   }
   function removeInteractable(object) {
-    interactables.splice(interactables.indexOf(object), 1);
+    const i = interactables.indexOf(object);
+    if (i >= 0) interactables.splice(i, 1); // con -1, splice quitaría el último interactivo (p. ej. la llave USB)
   }
   const raycaster = new THREE.Raycaster();
   const CENTER = new THREE.Vector2();
@@ -223,27 +255,97 @@ export function createGame(container) {
   }
   let target = null;
   on('mousedown', () => {
-    if (!controls.isLocked || state !== 'playing' || !target) return;
+    if (!controls.isLocked || state !== 'playing') return;
+    // Primero se cierra la nota abierta y se suelta la caja que se lleva
+    if (puzzles?.reading) return puzzles.closeReading();
+    if (physics?.held) return physics.release(camera.getWorldDirection(new THREE.Vector3()));
+    if (!target) return;
     vm.grab();
     target.userData.interact.use();
   });
 
   // --- Puzzle 1 (SCRUM-15): terminal con contraseña ---
-  function openTerminal() {
+  // La misma consola sirve para el reinicio final (modo 'reboot', SCRUM-31)
+  let termMode = 'password';
+  function openTerminal(mode = 'password') {
+    termMode = mode;
     state = 'terminal';
     controls.unlock();
     setUi({
       invOpen: false,
       termOpen: true,
       termUnlocked: false,
-      termLog: 'NOC: KERNEL PANIC\npanel de seguridad: CERRADO\n\nIngrese el código para abrir el panel de la tarjeta de acceso.\n',
+      termMode: mode,
+      termTitle: mode === 'reboot' ? 'root@boveda — consola de la puerta blindada' : 'root@oficina — terminal de emergencia',
+      termLog: mode === 'reboot'
+        ? 'BÓVEDA: cerraduras 3/3 ACTIVAS\nsistema principal: KERNEL PANIC\n\nEscriba "reboot" para reiniciar el sistema y liberar la puerta.\n'
+        : 'NOC: KERNEL PANIC\npanel de seguridad: CERRADO\n\nIngrese el código para abrir el panel de la tarjeta de acceso.\n',
     });
   }
   function closeTerminal(relock = true) {
     setUi({ termOpen: false });
-    state = 'playing';
+    if (state === 'terminal') state = 'playing';
     setOverlay('PAUSA', 'El tiempo está detenido', 'Continuar', true);
     if (relock) controls.lock(); // si el navegador lo permite, la pausa se oculta de inmediato
+  }
+  function submitTerminal(value) {
+    if (termMode === 'reboot') return submitReboot(value);
+    submitPassword(value);
+  }
+  // --- Final (SCRUM-31): reinicio del sistema y apertura de la puerta blindada ---
+  function submitReboot(value) {
+    const cmd = value.trim().toLowerCase();
+    if (!cmd) return;
+    if (cmd !== 'reboot' && cmd !== 'sudo reboot') {
+      setUi({ termLog: `${getUi().termLog}\n> ${value}\n${cmd === 'help' ? 'comandos: reboot, help' : `comando no encontrado: ${cmd} (escriba help)`}\n` });
+      return;
+    }
+    setUi({ termUnlocked: true, termLog: `${getUi().termLog}\n> reboot\nReiniciando servicios...\n[ OK ] kernel\n[ OK ] cerraduras\n[ OK ] puerta blindada: LIBERADA\n` });
+    audio.play('ok');
+  }
+  function startReboot() {
+    state = 'rebooting';
+    objective('Reinicio en curso...');
+    world.flicker(2.6);
+    audio.play('power');
+    setTimeout(() => {
+      if (state !== 'rebooting') return;
+      world.openDoor(world.doors.find((d) => d.final));
+      audio.play('door', { at: world.get('Puerta_Blindada').getWorldPosition(new THREE.Vector3()) });
+      say('Sistema restaurado: la puerta blindada se abre', 4000);
+    }, 2600);
+    setTimeout(() => state === 'rebooting' && endGame(true), 5600);
+  }
+  function exitTerminal() {
+    const rebooted = termMode === 'reboot' && getUi().termUnlocked;
+    closeTerminal();
+    if (rebooted) startReboot();
+  }
+
+  // --- Puzzle 3 (SCRUM-27): teclado de la caja fuerte ---
+  function openKeypad() {
+    state = 'keypad';
+    controls.unlock();
+    setUi({ invOpen: false, keypadOpen: true, keypadStatus: '' });
+  }
+  function closeKeypad(relock = true) {
+    setUi({ keypadOpen: false });
+    if (state === 'keypad') state = 'playing';
+    setOverlay('PAUSA', 'El tiempo está detenido', 'Continuar', true);
+    if (relock) controls.lock();
+  }
+  function submitKeypad(code) {
+    if (puzzles.submitSafe(code)) {
+      setUi({ keypadStatus: 'ok' });
+      say('La caja fuerte se abrió: dentro hay una llave USB', 4500);
+      setTimeout(() => getUi().keypadOpen && closeKeypad(), 700);
+      return true;
+    }
+    setUi({ keypadStatus: 'error' });
+    return false;
+  }
+  function keypadBeep() {
+    audio.play('beep');
   }
   function submitPassword(value) {
     const attempt = value.toUpperCase().replace(/[\s-]/g, '');
@@ -254,12 +356,15 @@ export function createGame(container) {
         termLog: `${getUi().termLog}\n> ****\nACCESO CONCEDIDO\nPanel de seguridad abierto: retire la tarjeta de acceso.\n\nLOG técnico: "perdí el plano de planta\nen el fondo del laberinto de racks"\n`,
       });
       world.panel.open();
+      audio.play('ok');
       takeItem('note'); // la pista ya se usó
       interactable(world.panel.card, 'Recoger tarjeta de acceso', () => {
         world.panel.card.removeFromParent();
         removeInteractable(world.panel.card);
         give('tarjeta');
-        say('Tarjeta de acceso: úsala en la puerta de la sala de racks');
+        puzzles.found('tarjeta'); // es una de las 3 "llaves" de la puerta blindada (lector de la cerradura verde)
+        audio.play('pickup');
+        say('Tarjeta de acceso: abre la sala de racks y el lector verde de la puerta blindada', 5000);
         objective('Usa la tarjeta en la puerta del NOC a la sala de racks');
       }, { hitRadius: 0.12 });
       world.setScreen(world.get('Pantalla_Terminal'), world.termText(['root@noc:~#', '', 'ACCESO CONCEDIDO', '', 'panel de seguridad: ABIERTO', '', '> retire la tarjeta de acceso']));
@@ -268,6 +373,7 @@ export function createGame(container) {
       return;
     }
     timeLeft = Math.max(1, timeLeft - WRONG_PENALTY);
+    audio.play('error');
     setUi({ termLog: `${getUi().termLog}\n> ${'*'.repeat(attempt.length)}\nACCESO DENEGADO (-${WRONG_PENALTY} s)\n` });
   }
 
@@ -301,6 +407,7 @@ export function createGame(container) {
       removeInteractable(flPickup);
       world.refreshShadows();
       give('flashlight');
+      audio.play('pickup');
       vm.setHolding(true);
       say('Encontraste una linterna. Presiona F para encenderla');
       objective('Encuentra la terminal del NOC');
@@ -309,15 +416,20 @@ export function createGame(container) {
     // --- Puzzle 1: Nota_Turno (NOC) -> Placa_Fundacion (recepción) -> Pantalla_Terminal ---
     const nota = world.get('Nota_Turno');
     interactable(nota, 'Recoger nota', () => {
+      const at = nota.getWorldPosition(new THREE.Vector3());
       nota.removeFromParent();
       removeInteractable(nota);
       give('note');
-      say(`"${nota.userData.texto}" Revísala con TAB`, 5000);
+      audio.play('pickup');
+      // La nota se lee como una hoja HTML en la escena (CSS3DRenderer)
+      puzzles.showNote(at, { title: 'Nota del turno', body: nota.userData.texto });
+      say('Revisa tus objetos con TAB', 3000);
       objective('Busca la placa de recepción');
     }, { hitRadius: 0.15 });
 
     const placa = world.get('Placa_Fundacion');
     interactable(placa, 'Leer placa', () => {
+      puzzles.readPlaca(); // texto 3D extruido (TextGeometry) frente a la placa
       say(`Placa: "${placa.userData.texto}"`, 4500);
       if (hasItem('note') && !world.panel.opened) objective('Ingresa el código en la terminal del NOC');
     });
@@ -328,31 +440,67 @@ export function createGame(container) {
       openTerminal();
     });
 
+    // --- Puzzles 2, 3 y 4 + llaves (puzzles.jsx) ---
+    puzzles = setupPuzzles({
+      scene, world, camera, interactable, removeInteractable, give, takeItem, hasItem, say, objective, audio, html3d,
+      flashlightOn: () => flashlightOn,
+      openKeypad,
+      openReboot: () => openTerminal('reboot'),
+    });
+
     // --- Puertas: las libres se abren con clic; las bloqueadas explican qué falta ---
     // La de la sala de racks se abre USANDO la tarjeta de acceso del inventario (SCRUM-16: usar un objeto en el lugar correcto).
-    // Después no tiene más usos, así que sale del inventario.
+    // La tarjeta se conserva: también es la "llave" del lector verde de la puerta blindada.
     const REQUIRES = { Puerta_NOC_Racks: 'tarjeta' };
     const LOCKED_MSG = {
       Puerta_NOC_Racks: 'BLOQUEADA: requiere la tarjeta de acceso (está en el panel junto a la terminal)',
-      Puerta_Racks_Bodega: 'BLOQUEADA: no hay energía en esta puerta',
-      Puerta_Blindada: 'Puerta blindada: tiene 3 cerraduras',
+      Puerta_Racks_Bodega: 'BLOQUEADA: no hay energía en esta puerta (tablero del cuarto eléctrico)',
     };
     for (const door of world.doors) {
-      interactable(door.object, door.final ? 'Revisar puerta blindada' : REQUIRES[door.name] ? 'Usar tarjeta de acceso' : 'Abrir puerta', () => {
+      if (door.final) {
+        interactable(door.object, 'Puerta blindada', () => puzzles.useFinalDoor());
+        continue;
+      }
+      interactable(door.object, REQUIRES[door.name] ? 'Usar tarjeta de acceso' : 'Abrir puerta', () => {
         const item = REQUIRES[door.name];
         if (item && hasItem(item)) {
           world.openDoor(door);
           removeInteractable(door.object);
-          takeItem(item);
+          audio.play('door', { at: door.object.getWorldPosition(new THREE.Vector3()), volume: 0.6 });
           say('Usaste la tarjeta de acceso: puerta desbloqueada');
-          objective('Explora la sala de racks (está a oscuras)');
+          objective('Explora la sala de racks (está a oscuras): busca la llave roja');
           return;
         }
-        if (door.locked) return say(LOCKED_MSG[door.name] ?? 'Bloqueada');
+        if (door.locked) {
+          audio.play('error', { volume: 0.5 });
+          return say(LOCKED_MSG[door.name] ?? 'Bloqueada');
+        }
         world.openDoor(door);
         removeInteractable(door.object);
+        audio.play('door', { at: door.object.getWorldPosition(new THREE.Vector3()), volume: 0.6, rate: 1.3 });
       });
     }
+
+    // --- Física (SCRUM-32): cajas de cartón que se empujan, levantan y lanzan ---
+    physics = createPhysics(scene, world, (at, strength) => audio.play('thud', { at, volume: 0.3 + strength * 0.7 }));
+    const BOX_SPOTS = [
+      [9.2, -19.6, 0.5], [9.25, -19.6, 0.4, 1.05], [10.1, -20.3, 0.45], [8.4, -21.4, 0.55], // pasillo
+      [21.5, -3.2, 0.5], [21.6, -3.2, 0.4, 1.05], [24.2, -4.6, 0.5], [27, -3.4, 0.45],        // bodega
+    ];
+    const free = (x, z, half) => !world.collides(new THREE.Vector3(x, 0, z), half + 0.05);
+    for (const [x, z, size, y] of BOX_SPOTS) {
+      if (!free(x, z, size / 2)) continue;
+      const mesh = physics.addBox(x, y ?? size / 2 + 0.01, z, size, Math.random() * Math.PI);
+      interactable(mesh, 'Levantar caja', () => physics.grab(mesh.userData.box));
+    }
+
+    // --- Audio posicional de los racks (SCRUM-33) ---
+    for (const [x, z] of [[24, -20], [32, -30], [38, -22], [20, -36]]) scene.add(audio.addRack(new THREE.Vector3(x, 1.2, z)));
+
+    // --- Glitch TSL en el video wall y monitores (SCRUM-35). Sin WebGPU queda en null y no pasa nada ---
+    createGlitchScreens(['M_VideoWall', 'M_Monitor0', 'M_Monitor1'].map(world.material).filter((m) => m?.emissiveMap))
+      .then((g) => { glitch = g; })
+      .catch((err) => console.info('Glitch TSL no disponible', err));
 
     // La linterna no usa batería: las pilas que trae el mapa de Blender se quitan de la escena
     const pilasEnMapa = [];
@@ -390,6 +538,7 @@ export function createGame(container) {
     warming = false;
 
     state = 'ready';
+    loadSeconds = (performance.now() - loadStart) / 1000;
     setUi({ overlayText: 'Tienes 10 minutos para escapar del datacenter', overlayButton: 'Comenzar' });
     if (import.meta.env.DEV) devShot();
   });
@@ -415,9 +564,21 @@ export function createGame(container) {
     if (q.has('open')) world.doors.filter((d) => !d.final).forEach(world.openDoor);
     if (q.has('panel')) world.panel.open();
     if (q.has('t')) timeLeft = Number(q.get('t'));
+    if (q.has('power')) puzzles.debugPower();
+    if (q.has('safe')) puzzles.submitSafe('0127');
+    if (q.has('drawers')) puzzles.debugDrawers(q.get('drawers').split(',').map(Number));
+    if (q.has('keys')) { ['tarjeta', 'llave_roja', 'usb'].forEach(give); ['tarjeta', 'roja', 'usb'].forEach(puzzles.found); }
+    if (q.has('read')) puzzles.readPlaca();
+    if (q.has('nota')) {
+      camera.updateMatrixWorld();
+      const at = camera.position.clone().add(camera.getWorldDirection(new THREE.Vector3()).multiplyScalar(1.2)).setY(1.0);
+      puzzles.showNote(at, { title: 'Nota del turno', body: world.get('Nota_Turno').userData.texto, style: q.get('nota') });
+    }
     setUi({ overlayOpen: false, invOpen: q.has('inv') });
     state = 'playing';
-    if (q.has('term')) openTerminal();
+    if (q.has('term')) openTerminal(q.get('term') || 'password');
+    if (q.has('keypad')) openKeypad();
+    if (q.has('say')) say(q.get('say'), 60000);
   }
 
   // --- Movimiento con colisiones (por eje, para deslizar en paredes) ---
@@ -452,11 +613,11 @@ export function createGame(container) {
       if (r) tryMove(() => controls.moveRight(r * speed * k));
       if (f || r) moving = sprint ? 1 : 0.6;
     }
-    if (state === 'terminal' || (controls.isLocked && (state === 'playing' || state === 'rebooting'))) {
+    if (state === 'terminal' || state === 'keypad' || (controls.isLocked && (state === 'playing' || state === 'rebooting'))) {
       timeLeft = Math.max(0, timeLeft - dt);
       const s = Math.ceil(timeLeft);
       setUi({ time: `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`, timerAlert: timeLeft < 120 });
-      if (timeLeft <= 0 && (state === 'playing' || state === 'terminal')) endGame(false);
+      if (timeLeft <= 0 && (state === 'playing' || state === 'terminal' || state === 'keypad')) endGame(false);
     }
     // Balanceo de cabeza al caminar
     bob += dt * (moving ? 7 + moving * 4 : 0);
@@ -468,11 +629,24 @@ export function createGame(container) {
       if (dark && !darkWarned) say('Está demasiado oscuro para ver', 3000);
       darkWarned = dark;
     }
-    world.setAlert(state !== 'won' && timeLeft < 120);
+    const alert = state !== 'won' && timeLeft < 120;
+    world.setAlert(alert);
+    camera.getWorldDirection(camDir);
+    puzzles.update(dt, t);
+    physics.update(dt, camera, camDir);
+    audio.update(dt, { isDark: world.isDark(camera.position), alert: alert && state !== 'lost' });
+    // Glitch de las pantallas: leve con picos al azar; fuerte durante la alerta roja y el reinicio
+    if (Math.random() < dt * 0.25) glitchSpike = 0.4 + Math.random() * 0.4;
+    glitchSpike = Math.max(0, glitchSpike - dt * 1.5);
+    glitch?.update(dt, t, state === 'rebooting' ? 1 : alert ? 0.8 : 0.12 + glitchSpike);
 
     if (vm) {
-      target = state === 'playing' ? findTarget() : null;
-      setUi({ hint: target ? `[clic] ${target.userData.interact.label}` : '', aiming: !!target });
+      const holding = !!physics.held;
+      target = state === 'playing' && !holding && !puzzles.reading ? findTarget() : null;
+      setUi({
+        hint: holding ? '[clic] Soltar caja' : puzzles.reading ? '[clic] o [E] cerrar' : target ? `[clic] ${target.userData.interact.label}` : '',
+        aiming: !!target,
+      });
       outline.selectedObjects = target ? [target] : [];
       vm.update(dt, t, camera, moving, !!target);
     }
@@ -483,7 +657,6 @@ export function createGame(container) {
     }
 
     // La linterna sale desde la mano derecha y apunta a la mira
-    camera.getWorldDirection(camDir);
     flashlight.position.set(0.16, -0.14, -0.1).applyQuaternion(camera.quaternion).add(camera.position);
     flashlight.target.position.copy(camera.position).addScaledVector(camDir, 8);
     // Con decaimiento físico (1/d²) una pared a 40 cm recibe ~25 veces más luz que una a 2 m y encandila.
@@ -495,6 +668,11 @@ export function createGame(container) {
     // Baja de golpe al acercarse (sin destello) y sube suave al alejarse
     flashScale = want < flashScale || !flashlightOn ? want : THREE.MathUtils.damp(flashScale, want, 8, dt);
     flashlight.intensity = flashlightOn ? FLASH_POWER * flashScale * (0.97 + Math.random() * 0.03) : 0;
+    // Los shaders propios (llave que brilla, tinta UV) leen el mismo haz de la linterna
+    flashUniforms.uFlashPos.value.copy(flashlight.position);
+    flashUniforms.uFlashDir.value.copy(camDir);
+    flashUniforms.uFlashOn.value = flashlightOn ? 1 : 0;
+    flashUniforms.uTime.value = t;
 
     fx.uniforms.time.value = t;
     fx.uniforms.danger.value = timeLeft < 120 ? 1 - timeLeft / 120 : 0;
@@ -502,7 +680,9 @@ export function createGame(container) {
     if (composer.passes.length > 1) composer.render(dt);
     frameStats.calls = renderer.info.render.calls;
     frameStats.triangles = renderer.info.render.triangles;
+    html3d.update(camera);
   }
+  let glitchSpike = 0;
   const frameStats = { calls: 0, triangles: 0 };
   animate();
 
@@ -511,27 +691,97 @@ export function createGame(container) {
     camera.updateProjectionMatrix();
     renderer.setSize(innerWidth, innerHeight);
     composer.setSize(innerWidth, innerHeight);
+    html3d.resize();
+    puzzles?.resize();
   });
 
-  return {
+  const api = {
     clickOverlay,
-    submitPassword,
-    closeTerminal,
+    submitTerminal,
+    exitTerminal,
+    submitKeypad,
+    closeKeypad,
+    keypadBeep,
+    toggleMute,
     // Números para el panel de depuración (SCRUM-19)
     stats: () => ({
       ...frameStats,
       geometries: renderer.info.memory.geometries,
       textures: renderer.info.memory.textures,
       lights: world ? scene.children.filter((o) => o.isLight).length : 0,
+      loadSeconds,
+      glitch: glitch ? 'WebGPU (TSL)' : 'sin WebGPU',
     }),
     dispose() {
       listeners.abort();
       cancelAnimationFrame(raf);
       clearTimeout(msgTimeout);
+      audio.stopAll();
+      audio.listener.context.suspend();
+      html3d.dispose();
+      glitch?.dispose();
       controls.dispose();
       composer.dispose();
       renderer.dispose();
       renderer.domElement.remove();
     },
   };
+  if (import.meta.env.DEV) {
+    // Prueba de recorrido completo (solo en desarrollo): para cada paso busca un punto ALCANZABLE caminando
+    // desde donde está el jugador (relleno por inundación con el radio y las colisiones reales, puertas cerradas incluidas),
+    // apunta con la mira como el jugador y hace clic con la misma lógica de findTarget (alcance, paredes, oscuridad).
+    const STEP = 0.25;
+    function reachableCells() {
+      const key = (i, j) => `${i},${j}`;
+      const p = new THREE.Vector3();
+      const start = [Math.round(camera.position.x / STEP), Math.round(camera.position.z / STEP)];
+      const seen = new Set([key(...start)]);
+      const q = [start];
+      while (q.length) {
+        const [i, j] = q.pop();
+        for (const [di, dj] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+          const ni = i + di, nj = j + dj, k = key(ni, nj);
+          if (seen.has(k) || Math.abs(ni) > 400 || Math.abs(nj) > 400) continue;
+          if (world.collides(p.set(ni * STEP, 0, nj * STEP), RADIUS)) continue;
+          seen.add(k);
+          q.push([ni, nj]);
+        }
+      }
+      return seen;
+    }
+    api.dev = {
+      start() {
+        controls.dispatchEvent({ type: 'lock' });
+        return state;
+      },
+      flash: (on = true) => setFlashlight(on),
+      ui: () => getUi(),
+      use(key) {
+        if (state !== 'playing') return { ok: false, why: `estado ${state}` };
+        if (puzzles.reading) puzzles.closeReading();
+        const objs = interactables.filter((o) => o.name === key || o.userData.interact?.label === key);
+        if (!objs.length) return { ok: false, why: 'no es interactivo ahora' };
+        const cells = reachableCells();
+        const c = new THREE.Vector3();
+        for (const obj of objs) {
+          new THREE.Box3().setFromObject(obj).getCenter(c);
+          const spots = [...cells]
+            .map((s) => s.split(',').map(Number))
+            .map(([i, j]) => ({ x: i * STEP, z: j * STEP, d: Math.hypot(i * STEP - c.x, j * STEP - c.z) }))
+            .filter((s) => s.d >= 0.45 && s.d <= 2.2)
+            .sort((a, b) => a.d - b.d);
+          for (const s of spots) {
+            camera.position.set(s.x, EYE, s.z);
+            camera.lookAt(c);
+            if (findTarget() !== obj) continue;
+            obj.userData.interact.use();
+            return { ok: true, at: [s.x, s.z], label: obj.userData.interact.label, msg: getUi().message, state };
+          }
+        }
+        return { ok: false, why: `inalcanzable o no se puede apuntar (${cells.size} celdas alcanzables)` };
+      },
+    };
+    window.__kp = api; // para medir rendimiento y probar el recorrido con scripts
+  }
+  return api;
 }

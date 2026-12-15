@@ -4,6 +4,9 @@ import { useUi } from './store.jsx';
 export default function Terminal({ onSubmit, onExit }) {
   const log = useUi((ui) => ui.termLog);
   const unlocked = useUi((ui) => ui.termUnlocked);
+  const mode = useUi((ui) => ui.termMode);
+  const title = useUi((ui) => ui.termTitle);
+  const command = mode === 'reboot'; // consola de comandos en vez de contraseña
   const [password, setPassword] = useState('');
   const logEl = useRef(null);
   const exitEl = useRef(null);
@@ -24,14 +27,14 @@ export default function Terminal({ onSubmit, onExit }) {
   return (
     <div id="term">
       <div className="screen">
-        <header>root@oficina — terminal de emergencia</header>
+        <header>{title}</header>
         <pre ref={logEl}>{log}</pre>
         {!unlocked && (
           <form onSubmit={submit}>
-            <label htmlFor="termInput">password:</label>
+            <label htmlFor="termInput">{command ? 'root@boveda:~#' : 'password:'}</label>
             <input
               id="termInput"
-              type="password"
+              type={command ? 'text' : 'password'}
               autoComplete="off"
               spellCheck={false}
               maxLength={24}
@@ -41,7 +44,7 @@ export default function Terminal({ onSubmit, onExit }) {
             />
           </form>
         )}
-        <button ref={exitEl} type="button" onClick={onExit}>{unlocked ? 'Continuar' : 'Salir'}</button>
+        <button ref={exitEl} type="button" onClick={onExit}>{unlocked ? (command ? 'Salir de la bóveda' : 'Continuar') : 'Salir'}</button>
       </div>
     </div>
   );

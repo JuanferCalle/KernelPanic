@@ -1,11 +1,35 @@
 import { useUi } from './store.jsx';
 
-const SLOTS = 4;
+const SLOTS = 5;
 const ITEMS = {
   flashlight: { icon: '🔦', name: 'Linterna', desc: 'Presiona F para encenderla o apagarla.' },
   note: { icon: '📝', name: 'Nota del turno', desc: '"La clave es el año de fundación (ver placa en recepción)."' },
-  tarjeta: { icon: '💳', name: 'Tarjeta de acceso', desc: 'Abre la puerta del NOC a la sala de racks. Se gasta al usarla.' },
+  tarjeta: { icon: '💳', name: 'Tarjeta de acceso', desc: 'Abre la puerta del NOC a la sala de racks y activa el lector verde de la puerta blindada.' },
+  llave_roja: { icon: '🔑', name: 'Llave roja', desc: 'Una de las 3 llaves de la salida: encaja en la cerradura roja de la puerta blindada, al fondo de la bóveda. Se usa al final.' },
+  nota_caja: { icon: '🧾', name: 'Nota del técnico', desc: '"Caja fuerte: 0x7F". El teclado pide 4 dígitos en decimal.' },
+  usb: { icon: '🔌', name: 'Llave USB', desc: 'Va en el puerto azul de la puerta blindada.' },
 };
+// Las 3 llaves de la puerta blindada (SCRUM-25)
+const KEYS = [
+  { id: 'tarjeta', icon: '💳', name: 'Tarjeta' },
+  { id: 'roja', icon: '🔑', name: 'Llave roja' },
+  { id: 'usb', icon: '🔌', name: 'Llave USB' },
+];
+
+function KeysCounter() {
+  const keys = useUi((ui) => ui.keys);
+  const n = KEYS.filter((k) => keys[k.id]).length;
+  return (
+    <div id="keys" title="Llaves de la puerta blindada">
+      <small>LLAVES PUERTA BLINDADA {n}/3</small>
+      {KEYS.map((k) => (
+        <span key={k.id} className={keys[k.id] ? 'got' : ''} title={k.name}>
+          {k.icon}
+        </span>
+      ))}
+    </div>
+  );
+}
 
 // El motor del juego dibuja el minimapa sobre este canvas (ver minimap.jsx)
 function Minimap() {
@@ -76,6 +100,7 @@ export default function Hud() {
   const messageVisible = useUi((ui) => ui.messageVisible);
   const invOpen = useUi((ui) => ui.invOpen);
   const aiming = useUi((ui) => ui.aiming);
+  const muted = useUi((ui) => ui.muted);
   return (
     <div id="hud">
       <div id="objective">{objective}</div>
@@ -84,6 +109,8 @@ export default function Hud() {
       <div id="crosshair" className={aiming ? 'active' : ''} />
       <div id="hint">{hint}</div>
       <div id="msg" className={messageVisible ? 'show' : ''}>{message}</div>
+      <KeysCounter />
+      {muted && <div id="muted">🔇 [N]</div>}
       <InventoryBar />
       <Minimap />
       {invOpen && <InventoryPanel />}

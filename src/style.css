@@ -9,7 +9,8 @@ canvas { display: block; }
 #crosshair { position: absolute; top: 50%; left: 50%; width: 4px; height: 4px; transform: translate(-50%, -50%); border-radius: 50%; background: #ecebe6cc; box-shadow: 0 0 0 1px #0008; }
 #crosshair.active { width: 22px; height: 22px; background: transparent; border: 2px solid #fb923c; box-shadow: 0 0 8px #fb923c88; transition: width .12s, height .12s; }
 #hint { position: absolute; top: calc(50% + 24px); left: 50%; transform: translateX(-50%); font-size: 13px; color: #fdba74; }
-#msg { position: absolute; bottom: 70px; left: 50%; transform: translateX(-50%); max-width: 70vw; text-align: center; background: #000c; padding: 8px 14px; opacity: 0; transition: opacity .3s; }
+/* Sobre el minimapa (ancho min(300px, 40vw), proporción 26x20 + leyenda) para que no lo tape */
+#msg { position: absolute; bottom: calc(min(300px, 40vw) * 0.78 + 62px); left: 50%; transform: translateX(-50%); max-width: 70vw; text-align: center; background: #000c; padding: 8px 14px; opacity: 0; transition: opacity .3s; }
 #msg.show { opacity: 1; }
 #inv { position: absolute; bottom: 20px; left: 20px; display: flex; gap: 6px; }
 .slot { position: relative; width: 64px; height: 64px; display: flex; flex-direction: column; align-items: center; justify-content: center; border: 1px solid #fb923c88; background: #000b; }
@@ -48,3 +49,31 @@ canvas { display: block; }
 #overlay button.secondary { margin-top: 0; padding: 6px 24px; font-size: 14px; background: transparent; border-color: #ecebe666; }
 #overlay button.secondary:hover { background: #ffffff14; }
 @keyframes blink { 50% { opacity: .55; } }
+/* Llaves de la puerta blindada (SCRUM-25) */
+#keys { position: absolute; top: 64px; left: 50%; transform: translateX(-50%); display: flex; gap: 6px; align-items: center; padding: 3px 10px; background: #000a; border: 1px solid #ecebe633; }
+#keys small { font-size: 10px; letter-spacing: 2px; opacity: .75; margin-right: 4px; }
+#keys span { font-size: 18px; filter: grayscale(1) brightness(.45); transition: filter .4s, transform .4s; }
+#keys span.got { filter: none; transform: scale(1.12); }
+#muted { position: absolute; top: 20px; right: 20px; font-size: 13px; padding: 3px 8px; background: #000a; border: 1px solid #ecebe633; }
+/* Notas en HTML 3D (CSS3DRenderer, SCRUM-29): no capturan el mouse, el juego sigue con el puntero bloqueado */
+#html3d { position: fixed !important; inset: 0; pointer-events: none; }
+.note3d { width: 360px; padding: 22px 26px; font-family: 'Courier New', monospace; color: #1f2937; background: #f5f0dc; box-shadow: 0 10px 40px #000a; border-radius: 2px; transform-origin: center; backface-visibility: hidden; }
+.note3d h3 { margin: 0 0 12px; font-size: 22px; letter-spacing: 2px; text-transform: uppercase; border-bottom: 2px dashed #1f293755; padding-bottom: 6px; }
+.note3d p { margin: 0 0 14px; font-size: 20px; line-height: 1.4; }
+.note3d small { font-size: 13px; opacity: .55; }
+.note3d.uv { background: #0b0614e6; color: #d8b4fe; border: 1px solid #a855f7; box-shadow: 0 0 40px #a855f766; }
+.note3d.uv h3 { border-color: #a855f799; }
+/* Teclado de la caja fuerte (SCRUM-27) */
+#keypad { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; background: #000b; }
+#keypad .pad { width: 250px; padding: 16px; background: linear-gradient(#3f4650, #23272e); border: 2px solid #6b7280; border-radius: 6px; box-shadow: 0 20px 60px #000c; text-align: center; animation: shake .35s; }
+#keypad .pad.ok { border-color: #4ade80; }
+#keypad header { font-size: 11px; letter-spacing: 2px; opacity: .7; margin-bottom: 8px; }
+#keypad output { display: block; margin-bottom: 12px; padding: 8px; font-size: 26px; letter-spacing: 4px; color: #4ade80; background: #04140a; border: 1px solid #14532d; text-shadow: 0 0 10px #22c55e; }
+#keypad .pad.error output { color: #f87171; text-shadow: 0 0 10px #ef4444; }
+#keypad .keys { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+#keypad .keys button { padding: 12px 0; font: inherit; font-size: 18px; color: #ecebe6; background: #111827; border: 1px solid #4b5563; border-radius: 4px; cursor: pointer; }
+#keypad .keys button:hover { background: #1f2937; }
+#keypad .keys button.fn { color: #fb923c; font-size: 14px; }
+#keypad small { display: block; margin-top: 10px; font-size: 11px; opacity: .7; }
+#keypad .exit { margin-top: 10px; padding: 4px 16px; font: inherit; color: #ecebe6; background: transparent; border: 1px solid #ecebe666; cursor: pointer; }
+@keyframes shake { 0%, 100% { transform: none; } 25% { transform: translateX(-6px); } 75% { transform: translateX(6px); } }

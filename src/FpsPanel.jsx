@@ -34,6 +34,8 @@ export default function FpsPanel({ getStats }) {
     'Draw calls': monitor(() => `${stat('calls')} / ${BUDGET.drawCalls}${check(stat('calls') <= BUDGET.drawCalls)}`, { interval: SAMPLE_MS }),
     Triángulos: monitor(() => `${(stat('triangles') / 1000).toFixed(0)}k / ${BUDGET.triangles / 1000}k${check(stat('triangles') <= BUDGET.triangles)}`, { interval: SAMPLE_MS }),
     Memoria: monitor(() => `${stat('geometries')} geometrías · ${stat('textures')} texturas · ${stat('lights')} luces`, { interval: 1000 }),
+    Carga: monitor(() => (stat('loadSeconds') ? `${stat('loadSeconds').toFixed(1)} s / ${BUDGET.loadSeconds} s${check(stat('loadSeconds') <= BUDGET.loadSeconds)}` : 'cargando...'), { interval: 1000 }),
+    'Glitch TSL': monitor(() => getStats()?.glitch ?? '—', { interval: 2000 }),
     Modelos: monitor(() => glbWeights().map((g) => `${g.name} ${g.mb.toFixed(2)} MB${g.mb <= BUDGET.glbMB ? '' : ' ✗'}`).join(' · ') || '—', { interval: 2000 }),
   });
 
