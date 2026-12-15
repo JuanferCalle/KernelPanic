@@ -8,13 +8,15 @@ import fontData from './fonts/dejavu_mono.typeface.json';
 const font = new Font(fontData);
 
 // --- Texto 3D (TextGeometry): letras extruidas de verdad, con volumen, luz y sombra ---
+// Optimización: curvas con 3 segmentos y bisel de 1 solo en letras grandes. Con 5 segmentos y bisel doble,
+// "FUNDADA EN 1987" tenía 11 316 triángulos y cada número del tablero más de 1000 (ahora ~10 veces menos).
+// No proyecta sombra: es pequeño y la sombra de la linterna lo volvería a dibujar cada cuadro.
 export function text3D(text, { size = 0.08, depth = 0.015, color = 0x7dd3fc, emissive = 0.6 } = {}) {
-  const geo = new TextGeometry(text, { font, size, depth, curveSegments: 5, bevelEnabled: true, bevelThickness: depth * 0.3, bevelSize: size * 0.025, bevelSegments: 2 });
+  const bevel = size >= 0.06;
+  const geo = new TextGeometry(text, { font, size, depth, curveSegments: 3, bevelEnabled: bevel, bevelThickness: depth * 0.3, bevelSize: size * 0.025, bevelSegments: 1 });
   geo.center();
   const mat = new THREE.MeshStandardMaterial({ color, emissive: color, emissiveIntensity: emissive, metalness: 0.3, roughness: 0.35 });
-  const mesh = new THREE.Mesh(geo, mat);
-  mesh.castShadow = true;
-  return mesh;
+  return new THREE.Mesh(geo, mat);
 }
 
 // --- HTML 3D (CSS3DRenderer): una hoja de papel en HTML ubicada en la escena, sobre el objeto ---

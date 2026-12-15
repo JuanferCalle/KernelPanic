@@ -34,9 +34,10 @@ export function createGame(container) {
   const on = (type, fn) => addEventListener(type, fn, { signal: listeners.signal });
 
   // --- Render ---
-  const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+  // Sin MSAA en el lienzo: la escena se dibuja en los render targets del composer (que no lo usan) y el MSAA
+  // solo encarecía la última pasada a pantalla completa. El borde lo suaviza la resolución dinámica de abajo.
+  const renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: 'high-performance' });
   renderer.setSize(innerWidth, innerHeight);
-  renderer.setPixelRatio(Math.min(devicePixelRatio, 1.5));
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
   renderer.toneMappingExposure = 0.9;
   renderer.shadowMap.enabled = true;
@@ -85,7 +86,46 @@ export function createGame(container) {
 
   // --- Postprocesado: bloom para LEDs/pantallas + viñeta, grano y aberración cromática ---
   const composer = new EffectComposer(renderer);
-  composer.setPixelRatio(renderer.getPixelRatio());
+
+  // --- Resolución dinámica (optimización) ---
+  // El costo de la GPU crece con los píxeles: a 2560×1440 hay 4 veces más que a 1280×720, y con una GPU
+  // integrada el juego bajaba a ~25 FPS. Se parte de un presupuesto de píxeles y luego la escala se ajusta
+  // sola según los FPS medidos: baja si el juego va lento y sube si sobra rendimiento.
+  const BASE_PR = Math.min(devicePixelRatio, 1.5);
+  const PIXEL_BUDGET = 2.0e6; // ~1920×1040 píxeles reales
+  const budgetScale = () => Math.min(1, Math.sqrt(PIXEL_BUDGET / (innerWidth * innerHeight * BASE_PR ** 2)));
+  let scale = 1;
+  let maxScale = 1; // tope que aprende: una escala que ya hizo caer los FPS no se vuelve a intentar
+  function applyScale(s) {
+    scale = THREE.MathUtils.clamp(s, 0.5, 1);
+    renderer.setPixelRatio(BASE_PR * scale);
+    composer.setPixelRatio(BASE_PR * scale); // también redimensiona las pasadas (bloom, contorno)
+  }
+  applyScale(budgetScale());
+  const perf = { frames: 0, since: 0, low: 0, high: 0, lastChange: 0, lastRaise: -1e9, fps: 0, frozen: false };
+  function adaptResolution(now) {
+    if (perf.frozen) return;
+    if (!perf.since) perf.since = now;
+    perf.frames++;
+    const elapsed = now - perf.since;
+    if (elapsed < 1000) return;
+    perf.fps = (perf.frames * 1000) / elapsed;
+    perf.frames = 0;
+    perf.since = now;
+    perf.low = perf.fps < 45 ? perf.low + 1 : 0;
+    perf.high = perf.fps >= 57 ? perf.high + 1 : 0;
+    if (perf.low >= 2 && scale > 0.5) {
+      // Si acaba de subir y ya no aguanta, la escala anterior queda como tope
+      if (now - perf.lastRaise < 8000) maxScale = Math.min(maxScale, scale * 0.85 + 0.001);
+      applyScale(scale * 0.85);
+      perf.low = perf.high = 0;
+      perf.lastChange = now;
+    } else if (perf.high >= 6 && scale < maxScale - 0.005 && now - perf.lastChange > 15000) {
+      applyScale(Math.min(maxScale, scale / 0.85));
+      perf.high = 0;
+      perf.lastChange = perf.lastRaise = now;
+    }
+  }
   composer.addPass(new RenderPass(scene, camera));
   // Resaltado del objeto interactivo al que se apunta (SCRUM-13)
   const outline = new OutlinePass(new THREE.Vector2(innerWidth, innerHeight), scene, camera);
@@ -498,9 +538,8 @@ export function createGame(container) {
     for (const [x, z] of [[24, -20], [32, -30], [38, -22], [20, -36]]) scene.add(audio.addRack(new THREE.Vector3(x, 1.2, z)));
 
     // --- Glitch TSL en el video wall y monitores (SCRUM-35). Sin WebGPU queda en null y no pasa nada ---
-    createGlitchScreens(['M_VideoWall', 'M_Monitor0', 'M_Monitor1'].map(world.material).filter((m) => m?.emissiveMap))
-      .then((g) => { glitch = g; })
-      .catch((err) => console.info('Glitch TSL no disponible', err));
+    // Se crea antes del precalentado: el shader GLSL de las pantallas queda compilado; la parte TSL arranca sola
+    glitch = createGlitchScreens(['M_VideoWall', 'M_Monitor0', 'M_Monitor1'].map(world.material).filter((m) => m?.emissiveMap));
 
     // La linterna no usa batería: las pilas que trae el mapa de Blender se quitan de la escena
     const pilasEnMapa = [];
@@ -526,11 +565,17 @@ export function createGame(container) {
     setUi({ overlayText: 'Preparando gráficos...' });
     vm.setHolding(true);
     outline.selectedObjects = [flPickup];
+    // Lo que empieza oculto (texto 3D de la placa, chispas...) también se compila ahora: si no, la primera
+    // vez que aparece congela el juego un momento mientras WebGL compila su shader
+    const hidden = [];
+    scene.traverse((o) => { if (!o.visible && (o.isMesh || o.isPoints)) hidden.push(o); });
+    hidden.forEach((o) => (o.visible = true));
     try {
       await Promise.all([renderer.compileAsync(scene, camera), renderer.compileAsync(vm.scene, camera)]);
     } catch (err) {
       console.warn('Precompilación de shaders incompleta', err); // el juego igual compila al dibujar
     }
+    hidden.forEach((o) => (o.visible = false));
     if (listeners.signal.aborted) return;
     composer.render(0); // primer cuadro: termina de enlazar los programas y llena los mapas de sombra
     outline.selectedObjects = [];
@@ -602,6 +647,10 @@ export function createGame(container) {
     if (!world || warming) return; // todavía cargando el mapa o compilando shaders
     world.update(dt, t);
 
+    // Se mide jugando (también en pausa: la escena se sigue dibujando igual); terminal y teclado no cuentan
+    if (state === 'playing' || state === 'rebooting') adaptResolution(now);
+    else perf.since = perf.frames = 0;
+
     let moving = 0;
     if (controls.isLocked && state === 'playing') {
       const sprint = keys.ShiftLeft || keys.ShiftRight;
@@ -638,7 +687,7 @@ export function createGame(container) {
     // Glitch de las pantallas: leve con picos al azar; fuerte durante la alerta roja y el reinicio
     if (Math.random() < dt * 0.25) glitchSpike = 0.4 + Math.random() * 0.4;
     glitchSpike = Math.max(0, glitchSpike - dt * 1.5);
-    glitch?.update(dt, t, state === 'rebooting' ? 1 : alert ? 0.8 : 0.12 + glitchSpike);
+    glitch?.update(dt, t, glitchPaused ? 0 : state === 'rebooting' ? 1 : alert ? 0.8 : 0.12 + glitchSpike);
 
     if (vm) {
       const holding = !!physics.held;
@@ -683,6 +732,7 @@ export function createGame(container) {
     html3d.update(camera);
   }
   let glitchSpike = 0;
+  let glitchPaused = false; // solo para perfilar en desarrollo
   const frameStats = { calls: 0, triangles: 0 };
   animate();
 
@@ -690,6 +740,7 @@ export function createGame(container) {
     camera.aspect = innerWidth / innerHeight;
     camera.updateProjectionMatrix();
     renderer.setSize(innerWidth, innerHeight);
+    applyScale(Math.min(scale, budgetScale())); // al agrandar la ventana se respeta el presupuesto de píxeles
     composer.setSize(innerWidth, innerHeight);
     html3d.resize();
     puzzles?.resize();
@@ -710,7 +761,8 @@ export function createGame(container) {
       textures: renderer.info.memory.textures,
       lights: world ? scene.children.filter((o) => o.isLight).length : 0,
       loadSeconds,
-      glitch: glitch ? 'WebGPU (TSL)' : 'sin WebGPU',
+      glitch: glitch?.mode ?? 'sin pantallas',
+      resolution: `${Math.round(innerWidth * BASE_PR * scale)}×${Math.round(innerHeight * BASE_PR * scale)} (${Math.round(scale * 100)} %)`,
     }),
     dispose() {
       listeners.abort();
@@ -750,12 +802,20 @@ export function createGame(container) {
       return seen;
     }
     api.dev = {
+      // Para perfilar: apagar efectos uno por uno y ver cuánto cuestan
+      fx: { outline, bloom, fx, composer, renderer, flashlight, scene, camera,
+        get vm() { return vm; },
+        glitch(on) { glitchPaused = !on; },
+        setScale(s) { perf.frozen = true; applyScale(s); }, // fija la escala (sin ajuste automático) para medir
+        perf,
+      },
       start() {
         controls.dispatchEvent({ type: 'lock' });
         return state;
       },
       flash: (on = true) => setFlashlight(on),
       ui: () => getUi(),
+      reach: () => reachableCells().size, // celdas de 25 cm alcanzables caminando desde la cámara
       use(key) {
         if (state !== 'playing') return { ok: false, why: `estado ${state}` };
         if (puzzles.reading) puzzles.closeReading();

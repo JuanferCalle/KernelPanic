@@ -86,6 +86,6 @@ El workflow `.github/workflows/deploy.yml` compila y publica en GitHub Pages en 
 
 ## Depuración
 
-En desarrollo aparece el panel **Rendimiento**: FPS, draw calls, triángulos, memoria, tiempo de carga, modo del glitch (WebGPU o sin él) y peso de cada modelo, comparados contra el presupuesto. En el sitio publicado se activa con `?debug` en la URL.
+En desarrollo aparece el panel **Rendimiento**: FPS, draw calls, triángulos, memoria, tiempo de carga, modo del glitch (WebGPU o sin él), resolución real (dinámica) y peso de cada modelo, comparados contra el presupuesto. En el sitio publicado se activa con `?debug` en la URL.
 
 Solo en desarrollo, la URL acepta atajos para revisar escenas sin jugar: `?cam=x,y,z,yaw,pitch` y además `give=flashlight,plano`, `open` (puertas), `power` (energía), `safe` (caja abierta), `drawers=3`, `keys` (las 3 llaves), `keypad`, `term=reboot`, `t=100` (segundos restantes).

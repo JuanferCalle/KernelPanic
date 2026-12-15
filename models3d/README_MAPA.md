@@ -4,9 +4,11 @@ Archivos en `models3d/`:
 
 | Archivo | Qué es |
 |---|---|
-| `kernelpanic_mapa.blend` / `.glb` | Instalación completa: 52 × 40 m, 8 zonas, ~40k triángulos, 2.4 MB |
+| `kernelpanic_mapa.blend` / `.glb` | Instalación completa: 52 × 40 m, 8 zonas, ~31k triángulos (antes ~40k), 2.1 MB |
 | `arms.blend` / `.glb` | Brazos humanos en primera persona (misma rig, acciones y nombres que antes) |
 | `build_assets.py` | Genera `arms.glb` y `flashlight.glb` |
+| `optimizar_mapa.py` | Reduce polígonos del mapa: borra caras ocultas y fusiona las coplanares (`-- --aplicar` para guardar) |
+| `optimizar_brazos.py` | Decimate de los brazos (14k → 5.7k triángulos), rehace las 6 animaciones y exporta `arms.glb` |
 | `textures/` | Pantallas, letreros, nota y placa (PNG) |
 
 Unidades en metros. glTF con Y arriba; en Blender X = este y Y = norte, así que en three.js el norte queda en −Z.

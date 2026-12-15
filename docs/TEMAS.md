@@ -14,8 +14,8 @@ Las rutas son relativas a la raíz del repositorio.
 | 7–8 | Física y colisiones | Colisiones del jugador con un índice espacial **STRtree** (jsts); cajas con física **cannon-es** (gravedad, rebote, choques, empujar, levantar y lanzar) | `src/world.jsx` (`collides`, `rayDistance`), `src/physics.jsx` |
 | 9–12 | Modelado en Blender e importación glTF | Mapa, brazos y linterna modelados en Blender; exportación GLB con *extras*; el código arma colisiones, luces, puertas y zonas desde los nombres y propiedades | `models3d/`, `src/world.jsx`, `models3d/README_MAPA.md` |
 | 9–12 | Animación de modelos | Brazos en primera persona con `AnimationMixer` (acciones de Blender) | `src/viewmodel.jsx` |
-| 13 | Optimización y depuración | Geometría estática fusionada por material, sombras congeladas, precompilado de shaders, panel de rendimiento (FPS, draw calls, triángulos, carga) | `src/world.jsx` (`mergeStatic`), `src/FpsPanel.jsx`, `docs/QA.md` |
-| 14 | WebGPU y TSL | Efecto de **glitch** en el video wall y monitores escrito en **TSL**, renderizado con `WebGPURenderer`; si no hay WebGPU el juego sigue sin el efecto | `src/glitch.jsx` |
+| 13 | Optimización y depuración | Geometría estática fusionada por material, sombras congeladas, precompilado de shaders, resolución dinámica, reducción de polígonos en Blender (caras ocultas, disolución de coplanares, Decimate en los brazos), panel de rendimiento (FPS, draw calls, triángulos, carga, resolución) | `src/world.jsx` (`mergeStatic`), `src/game.jsx` (`adaptResolution`), `models3d/optimizar_mapa.py`, `models3d/optimizar_brazos.py`, `src/FpsPanel.jsx`, `docs/QA.md` |
+| 14 | WebGPU y TSL | Efecto de **glitch** en el video wall y monitores: el campo de glitch se calcula en **TSL** con `WebGPURenderer` y un shader GLSL lo aplica a cada pantalla; si no hay WebGPU el juego sigue sin el efecto | `src/glitch.jsx` |
 
 ## Shaders propios
 
@@ -33,7 +33,7 @@ Los shaders que dependen de la linterna comparten los mismos *uniforms* (`flashU
 
 ### TSL (WebGPU)
 
-`src/glitch.jsx` define el efecto con nodos TSL (`Fn`, `uv`, `texture`, `hash`, `step`, `mix`, `smoothstep`):
+`src/glitch.jsx` define el efecto con nodos TSL (`Fn`, `uniform`, `uv`, `hash`, `step`, `floor`, `fract`, `sin`, `smoothstep`):
 
 - bandas horizontales que saltan,
 - separación RGB,
@@ -42,7 +42,12 @@ Los shaders que dependen de la linterna comparten los mismos *uniforms* (`flashU
 - grano,
 - una franja que baja.
 
-El juego dibuja con `WebGLRenderer` y los materiales TSL necesitan `WebGPURenderer`, así que el efecto corre en un renderer WebGPU fuera de pantalla, a unas 20 actualizaciones por segundo. Cada resultado se copia a una `CanvasTexture` que usan las pantallas del mapa.
+El juego dibuja con `WebGLRenderer` y los materiales TSL necesitan `WebGPURenderer`, así que el efecto se divide en dos partes:
+
+1. **TSL (WebGPU, fuera de pantalla):** unas 20 veces por segundo calcula un "campo de glitch" de 64×256 píxeles. Cada canal guarda una parte del efecto: R el desplazamiento de la banda, G el bloque congelado, B el ruido y las líneas de escaneo, A la separación RGB. El campo se lee de la GPU con `readRenderTargetPixelsAsync`, que no bloquea, y se copia a una `DataTexture` de 64 KB.
+2. **GLSL (WebGL, `onBeforeCompile`):** el shader de cada pantalla lee el campo y deforma su propia imagen a resolución completa.
+
+Una primera versión renderizaba la pantalla entera en WebGPU y la copiaba a un canvas 2D. Esa copia entre las dos APIs detenía la GPU: en la sala de racks el percentil 95 del tiempo de cuadro llegaba a 89 ms (tirones visibles). Con el campo pequeño y la lectura asíncrona bajó a 4.7 ms, con el mismo efecto.
 
 La intensidad depende del estado del juego:
 

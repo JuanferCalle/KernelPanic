@@ -4,17 +4,28 @@
 
 Los mismos valores están en `src/budget.jsx` y el panel **Rendimiento** los compara en vivo.
 
-| Métrica | Presupuesto | Medido (14 dic 2026, Sprint 4) |
+| Métrica | Presupuesto | Medido (15 dic 2026, después de la optimización) |
 |---|---|---|
-| FPS | ≥ 30 (meta 60) en portátil de gama media | Recepción 144 · Sala de racks con linterna 110 · Alerta roja con linterna y glitch 63 · Bóveda 144 (*) |
-| Draw calls por cuadro | ≤ 600 | 47–130 en esas vistas |
-| Triángulos por cuadro | ≤ 1 500 000 | 35k–91k en esas vistas |
-| Peso por modelo `.glb` | ≤ 3 MB | mapa 2.34 MB · brazos 0.55 MB · linterna 0.07 MB |
+| FPS | ≥ 30 (meta 60) en portátil de gama media | Ver la tabla de abajo (*) |
+| Draw calls por cuadro | ≤ 600 | 38–150 según la vista |
+| Triángulos por cuadro | ≤ 1 500 000 | 19k–58k según la vista (antes 33k–99k) |
+| Peso por modelo `.glb` | ≤ 3 MB | mapa 2.06 MB · brazos 0.32 MB · linterna 0.07 MB |
 | Carga inicial (build de producción, sin caché) | ≤ 10 s | 8.3 s la primera vez (los shaders se compilan en frío) y 3.4–4.0 s después |
 
 Los conteos incluyen todas las pasadas de un cuadro: cámara, sombras, contorno y postprocesado.
 
-(*) Medido con Chrome y la GPU integrada AMD Radeon (Direct3D 11) de un portátil, a 1280×720, promediando 5 s por vista. La pantalla del equipo limita el máximo a 144. Prueba de 5 minutos en la vista más cargada (Sala de racks con linterna, cajas con física y glitch WebGPU activo, cámara fija): mínimo 53 FPS, percentil 5 de 60 y mediana de 68. Falta repetir la medición en la URL pública, donde se suma la descarga (≈ 3 MB de modelos, ≈ 1.3 MB de JavaScript y 0.7 MB más de `three/webgpu` si el navegador tiene WebGPU).
+(*) Medido con Chrome en un portátil con pantalla de 2560×1440 a 144 Hz, con sincronización vertical (como se juega). Vista más cargada: sala de racks con linterna.
+
+| Configuración | Sala de racks | Recepción |
+|---|---|---|
+| GPU integrada AMD Radeon, 2560×1440 al 100 % (antes de la resolución dinámica) | 19–24 FPS | 35 FPS |
+| GPU integrada, resolución dinámica (se estabiliza en 50–56 %) | mediana 48, peor segundo 39 | — |
+| GPU dedicada NVIDIA RTX 4060, 2560×1440 al 100 % | 118 FPS | 139 FPS |
+| GPU integrada, 1280×720 (30 s girando la cámara) | mediana 48, 1 cuadro de más de 50 ms | mediana 141 |
+
+Con la GPU integrada, el costo está en iluminar cada píxel (16 luces, sombras y mapas de normales). Apagar el contorno, el bloom, los brazos o la sombra de la linterna cambia 1–2 FPS; bajar la resolución lo cambia todo. Una prepasada de profundidad no mejoró nada (no hay sobre-dibujado que ahorrar) y se descartó. En Windows conviene que el navegador use la GPU dedicada: Configuración → Sistema → Pantalla → Gráficos → el navegador → *Alto rendimiento*.
+
+Falta repetir la medición en la URL pública, donde se suma la descarga (≈ 2.5 MB de modelos, ≈ 1.3 MB de JavaScript y 0.7 MB más de `three/webgpu` si el navegador tiene WebGPU).
 
 ### Decisiones que mantienen el presupuesto
 
@@ -23,7 +34,13 @@ Los conteos incluyen todas las pasadas de un cuadro: cámara, sombras, contorno 
 - La sombra de la linterna solo se actualiza mientras está encendida.
 - Las luces de las zonas se agrupan: 1 o 2 luces reales por zona en vez de los 70 puntos de luz del `.blend`.
 - Las colisiones usan un STRtree (jsts) con los ~22 mil triángulos que tienen colisión: cada consulta solo revisa los triángulos cercanos al jugador o al rayo. Las cajas con física usan ese mismo índice para chocar con los muros: no se duplica el mapa en cannon-es.
-- El glitch TSL se actualiza a ~20 Hz en un renderer WebGPU aparte y `three/webgpu` se descarga solo si el navegador tiene WebGPU.
+- El glitch TSL calcula solo un campo de 64×256 a ~20 Hz y lo lee sin bloquear (`readRenderTargetPixelsAsync`); la imagen la deforma un shader GLSL en la propia pantalla. `three/webgpu` se descarga solo si el navegador tiene WebGPU.
+- Resolución dinámica: se parte de un presupuesto de ~2 millones de píxeles y cada segundo se miden los FPS. Con menos de 45 FPS durante 2 s la escala baja un 15 % (mínimo 50 %); con 57 o más durante 6 s sube, sin pasar de una escala que ya falló. El panel muestra la resolución real.
+- Polígonos (Blender): `models3d/optimizar_mapa.py` borra las caras que nunca se ven (tapadas por completo por otra cara a menos de 4 mm) y fusiona las coplanares, sin cruzar materiales ni islas UV. El mapa pasó de 39 726 a 31 270 triángulos: zócalos −38 %, muros −20 %, racks de 88 a 74 cada uno, pisos y techos de ~1 300 a ~100. `models3d/optimizar_brazos.py` aplica un Decimate a los brazos: de 14 210 a 5 684 triángulos, con las 6 animaciones intactas.
+- Texto 3D con 3 segmentos de curva y bisel simple (antes "FUNDADA EN 1987" tenía 11 316 triángulos).
+- Pisos, techos, zócalos, bandejas de cable y lámparas no proyectan sombra: la sombra de la linterna dibuja ~13 000 triángulos menos por cuadro.
+- Sin MSAA en el lienzo (la escena se dibuja en los render targets del composer, que no lo usan).
+- En el precalentado también se compilan los objetos ocultos (texto de la placa, etc.) y el shader TSL del glitch: no hay tirones la primera vez que aparecen.
 - Las chispas son partículas en GPU: la trayectoria la calcula el vertex shader, no JavaScript.
 - Los materiales nuevos (llave, tinta UV, hologramas, cajas, texto 3D) se precompilan antes de "Comenzar".
 

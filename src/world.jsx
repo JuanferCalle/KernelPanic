@@ -478,6 +478,16 @@ export function buildWorld(scene, gltf) {
 
   // Después de construir colisiones, zonas y luces (necesitan las piezas originales)
   mergeStatic(map);
+  // Optimización: lo que nunca tapa la luz no proyecta sombra (sí la recibe). La linterna vuelve a dibujar
+  // cada cuadro todo lo que proyecta sombra; esto le quita ~13 000 triángulos a esa pasada.
+  // Pisos y techos (las luces están entre ambos), zócalos, bandejas de cable y lámparas del techo
+  const NO_SHADOW_MAT = new Set(['M_PisoTecnico', 'M_Techo', 'M_Baliza', 'M_Bombilla']);
+  const NO_SHADOW_OBJ = /^(Zocalos|Bandejas_Cable|Cables_Bandeja|Luminarias_|Lampara_)/;
+  map.traverse((o) => {
+    if (!o.isMesh) return;
+    const named = o.name.match(NO_SHADOW_OBJ) || o.parent?.name.match(NO_SHADOW_OBJ);
+    if (named || [o.material].flat().every((m) => NO_SHADOW_MAT.has(m.name))) o.castShadow = false;
+  });
 
   // --- Plano de la instalación (se esconde aquí; al recogerlo aparece el minimapa) ---
   const planoPanel = makePanel(512, 360, (g, w, h) => {

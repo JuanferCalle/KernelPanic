@@ -36,6 +36,7 @@ export default function FpsPanel({ getStats }) {
     Memoria: monitor(() => `${stat('geometries')} geometrías · ${stat('textures')} texturas · ${stat('lights')} luces`, { interval: 1000 }),
     Carga: monitor(() => (stat('loadSeconds') ? `${stat('loadSeconds').toFixed(1)} s / ${BUDGET.loadSeconds} s${check(stat('loadSeconds') <= BUDGET.loadSeconds)}` : 'cargando...'), { interval: 1000 }),
     'Glitch TSL': monitor(() => getStats()?.glitch ?? '—', { interval: 2000 }),
+    Resolución: monitor(() => getStats()?.resolution ?? '—', { interval: 1000 }),
     Modelos: monitor(() => glbWeights().map((g) => `${g.name} ${g.mb.toFixed(2)} MB${g.mb <= BUDGET.glbMB ? '' : ' ✗'}`).join(' · ') || '—', { interval: 2000 }),
   });
 
